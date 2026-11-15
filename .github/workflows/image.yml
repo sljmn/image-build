@@ -133,15 +133,26 @@ jobs:
           if [ -f herokuish-cache.tar ]; then
             docker run --rm -v herokuish-cache:/cache -v "$PWD:/in" busybox tar -xf /in/herokuish-cache.tar -C /cache
           fi
-          cid=$(docker container create -v herokuish-cache:/cache --env CACHE_PATH=/cache --env USER=herokuishuser \
-            --env-file "$RUNNER_TEMP/build.env" herokuish-source /build)
+          # Build-env is read from a mounted file, not passed with --env-file:
+          # docker commit keeps a container's environment as image ENV, so
+          # SECRET_KEY_BASE_DUMMY=1 reached production and Rails ignored the real
+          # SECRET_KEY_BASE (a random key per container, new on every deploy).
+          cid=$(docker container create -v herokuish-cache:/cache -v "$RUNNER_TEMP/build.env:/tmp/build.env:ro" \
+            --env CACHE_PATH=/cache --env USER=herokuishuser \
+            herokuish-source /bin/bash -c 'set -a; . /tmp/build.env; set +a; exec /build')
           docker container start -a "$cid"
           [ "$(docker container wait "$cid")" = 0 ]
           docker container commit \
             --change "LABEL org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}" \
             --change "LABEL org.opencontainers.image.revision=$SHA" \
             --change "LABEL com.dokku.builder-type=herokuish" \
+            --change 'CMD ["/build"]' \
             "$cid" "$IMAGE:$SHA" >/dev/null
+          if [ -s "$RUNNER_TEMP/build.env" ]; then
+            leaked=$(docker image inspect "$IMAGE:$SHA" --format '{{range .Config.Env}}{{println .}}{{end}}' \
+              | cut -d= -f1 | grep -Fxf <(cut -d= -f1 "$RUNNER_TEMP/build.env") || true)
+            if [ -n "$leaked" ]; then echo "::error::Build-env leaked into the image: $leaked"; exit 1; fi
+          fi
           docker push -q "$IMAGE:$SHA"
           rm -f herokuish-cache.tar
           docker run --rm -v herokuish-cache:/cache -v "$PWD:/out" busybox tar -cf /out/herokuish-cache.tar -C /cache .
