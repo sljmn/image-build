@@ -1,4 +1,4 @@
-# Builds the app image on a hosted runner (Avrea by default) and pushes it to ghcr.io/sljmn/<repo>:<sha>.
+# Builds the app image on a self-hosted runner (agent-ci-lw by default) and pushes it to ghcr.io/sljmn/<repo>:<sha>.
 # Call it as the last job of a repository's CI, after the test jobs, on the
 # default branch only. It sets the commit status "image" with the digest, which
 # bin/deploy reads to run `dokku git:from-image` on the server.
@@ -36,7 +36,7 @@ on:
         type: string
         default: gliderlabs/herokuish:v0.11.25-24
       cache-url:
-        description: "GHA cache endpoint; empty uses the runner default (for example Ubicloud transparent cache)"
+        description: "GHA cache endpoint; empty uses the runner default (or local NVMe cache on self-hosted runners)"
         type: string
         default: ""
       runs-on:
@@ -67,6 +67,22 @@ jobs:
       - name: Image name
         run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
 
+      - name: Detect local runner cache
+        id: local_cache
+        run: |
+          repo_slug="${GITHUB_REPOSITORY//\//__}"
+          if [ -d /var/lib/ci-cache/herokuish ]; then
+            mkdir -p "/var/lib/ci-cache/herokuish/$repo_slug"
+            echo "herokuish=/var/lib/ci-cache/herokuish/$repo_slug" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -d /var/lib/ci-cache/buildx ]; then
+            mkdir -p "/var/lib/ci-cache/buildx/$repo_slug"
+            echo "buildx=/var/lib/ci-cache/buildx/$repo_slug" >> "$GITHUB_OUTPUT"
+            if [ -f "/var/lib/ci-cache/buildx/$repo_slug/index.json" ]; then
+              echo "buildx_has_cache=true" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
       - name: Log in to GHCR
         run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
 
@@ -78,11 +94,25 @@ jobs:
             -f description="Building image" \
             -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" >/dev/null
 
-      # Dockerfile apps: BuildKit with the selected runner cache.
+      # Dockerfile apps: BuildKit with local NVMe cache when available, else GHA cache.
       - if: inputs.builder == 'dockerfile'
         uses: docker/setup-buildx-action@v3
 
-      - if: inputs.builder == 'dockerfile'
+      - if: inputs.builder == 'dockerfile' && steps.local_cache.outputs.buildx != ''
+        id: dockerfile_local
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ inputs.dockerfile }}
+          push: true
+          provenance: false
+          build-args: ${{ inputs.build-args }}
+          tags: ${{ env.IMAGE }}:${{ env.SHA }}
+          labels: org.opencontainers.image.revision=${{ env.SHA }}
+          cache-from: ${{ steps.local_cache.outputs.buildx_has_cache == 'true' && format('type=local,src={0}', steps.local_cache.outputs.buildx) || '' }}
+          cache-to: type=local,dest=${{ steps.local_cache.outputs.buildx }},mode=max
+
+      - if: inputs.builder == 'dockerfile' && steps.local_cache.outputs.buildx == ''
         id: dockerfile
         uses: docker/build-push-action@v6
         with:
@@ -96,9 +126,9 @@ jobs:
           cache-from: ${{ inputs.cache-url && format('type=gha,url_v2={0}', inputs.cache-url) || 'type=gha' }}
           cache-to: ${{ inputs.cache-url && format('type=gha,url_v2={0},mode=max', inputs.cache-url) || 'type=gha,mode=max' }}
 
-      # Herokuish apps: the same steps Dokku's herokuish builder runs on the
-      # server (copy-source, /build, commit), on the runner instead.
-      - if: inputs.builder == 'herokuish'
+      # Herokuish apps: use local NVMe cache dir directly on self-hosted runners,
+      # falling back to actions/cache tarball on hosted runners.
+      - if: inputs.builder == 'herokuish' && steps.local_cache.outputs.herokuish == ''
         name: Restore buildpack cache
         uses: actions/cache/restore@v4
         with:
@@ -112,6 +142,7 @@ jobs:
           STACK: ${{ inputs.herokuish-image }}
           BUILD_ENV: ${{ inputs.build-env }}
           BUILDPACKS: ${{ inputs.buildpacks }}
+          LOCAL_HEROKUISH_CACHE: ${{ steps.local_cache.outputs.herokuish }}
         run: |
           set -euo pipefail
           src=$(mktemp -d)
@@ -129,15 +160,24 @@ jobs:
           docker build -q -f "$RUNNER_TEMP/copy-source.Dockerfile" --build-arg APP_IMAGE="$STACK" -t herokuish-source "$src"
 
           printf '%s\n' "$BUILD_ENV" | grep -v '^\s*$' > "$RUNNER_TEMP/build.env" || true
-          docker volume create herokuish-cache >/dev/null
-          if [ -f herokuish-cache.tar ]; then
-            docker run --rm -v herokuish-cache:/cache -v "$PWD:/in" busybox tar -xf /in/herokuish-cache.tar -C /cache
+
+          if [ -n "$LOCAL_HEROKUISH_CACHE" ]; then
+            exec 9>"${LOCAL_HEROKUISH_CACHE}.lock"
+            flock -w 1800 9
+            CACHE_MOUNT="$LOCAL_HEROKUISH_CACHE:/cache"
+          else
+            docker volume create herokuish-cache >/dev/null
+            if [ -f herokuish-cache.tar ]; then
+              docker run --rm -v herokuish-cache:/cache -v "$PWD:/in" busybox tar -xf /in/herokuish-cache.tar -C /cache
+            fi
+            CACHE_MOUNT="herokuish-cache:/cache"
           fi
+
           # Build-env is read from a mounted file, not passed with --env-file:
           # docker commit keeps a container's environment as image ENV, so
           # SECRET_KEY_BASE_DUMMY=1 reached production and Rails ignored the real
           # SECRET_KEY_BASE (a random key per container, new on every deploy).
-          cid=$(docker container create -v herokuish-cache:/cache -v "$RUNNER_TEMP/build.env:/tmp/build.env:ro" \
+          cid=$(docker container create -v "$CACHE_MOUNT" -v "$RUNNER_TEMP/build.env:/tmp/build.env:ro" \
             --env CACHE_PATH=/cache --env USER=herokuishuser \
             herokuish-source /bin/bash -c 'set -a; . /tmp/build.env; set +a; exec /build')
           docker container start -a "$cid"
@@ -154,10 +194,13 @@ jobs:
             if [ -n "$leaked" ]; then echo "::error::Build-env leaked into the image: $leaked"; exit 1; fi
           fi
           docker push -q "$IMAGE:$SHA"
-          rm -f herokuish-cache.tar
-          docker run --rm -v herokuish-cache:/cache -v "$PWD:/out" busybox tar -cf /out/herokuish-cache.tar -C /cache .
 
-      - if: inputs.builder == 'herokuish'
+          if [ -z "$LOCAL_HEROKUISH_CACHE" ]; then
+            rm -f herokuish-cache.tar
+            docker run --rm -v herokuish-cache:/cache -v "$PWD:/out" busybox tar -cf /out/herokuish-cache.tar -C /cache .
+          fi
+
+      - if: inputs.builder == 'herokuish' && steps.local_cache.outputs.herokuish == ''
         name: Save buildpack cache
         uses: actions/cache/save@v4
         with:
