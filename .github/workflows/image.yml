@@ -38,10 +38,10 @@ on:
       cache-url:
         description: "GHA cache endpoint; empty uses the runner default (for example Ubicloud transparent cache)"
         type: string
-        default: https://cache.avrea.com/
+        default: ""
       runs-on:
         type: string
-        default: avrea-ubuntu-latest-4-vcpu
+        default: leaseweb-ubuntu-latest
     outputs:
       digest:
         value: ${{ jobs.image.outputs.digest }}
